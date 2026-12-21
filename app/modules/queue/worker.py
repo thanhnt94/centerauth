@@ -145,9 +145,16 @@ async def _generate_text_full(provider, prompt: str) -> str:
 # Callback delivery
 # -------------------------------------------------------------------
 
-async def _send_callback(task: QueuedTask):
+async def _send_callback(task: QueuedTask, is_retry: bool = False):
     """POST the task result to the satellite's callback_url."""
     if not task.callback_url:
+        return
+
+    # Check for dead domains immediately to avoid wasting DNS and socket resources
+    dead_domains = ["mindstack.click", "localhost", "127.0.0.1"]
+    if any(d in (task.callback_url or "") for d in dead_domains):
+        task.callback_status = "abandoned"
+        logger.info(f"[QueueWorker] Callback abandoned for dead domain in task {task.id}: {task.callback_url}")
         return
 
     payload = {
@@ -170,24 +177,23 @@ async def _send_callback(task: QueuedTask):
             "X-Queue-Token": queue_token,
             "Authorization": f"Bearer {queue_token}"
         }
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(
                 task.callback_url,
                 json=payload,
-                timeout=15.0,
                 headers=headers
             )
             if resp.status_code < 300:
                 task.callback_status = "sent"
                 logger.info(f"[QueueWorker] Callback sent for task {task.id} -> {resp.status_code}")
             else:
-                task.callback_status = "failed"
+                task.callback_status = "abandoned" if is_retry else "failed"
                 logger.warning(
                     f"[QueueWorker] Callback failed for task {task.id}: "
                     f"HTTP {resp.status_code} — {resp.text[:200]}"
                 )
     except Exception as e:
-        task.callback_status = "failed"
+        task.callback_status = "abandoned" if is_retry else "failed"
         logger.error(f"[QueueWorker] Callback exception for task {task.id}: {e}")
 
 
@@ -200,24 +206,27 @@ async def start_callback_retry_worker():
     logger.info("[QueueWorker] Callback Retry Worker started.")
     while True:
         try:
-            await asyncio.sleep(15)
+            await asyncio.sleep(30)
             async with SessionLocal() as db:
+                from datetime import timedelta
+                cutoff = datetime.utcnow() - timedelta(hours=2)
                 stmt = (
                     select(QueuedTask)
                     .where(
                         QueuedTask.status == "completed",
                         QueuedTask.callback_status == "failed",
-                        QueuedTask.callback_url.isnot(None)
+                        QueuedTask.callback_url.isnot(None),
+                        QueuedTask.completed_at >= cutoff
                     )
-                    .order_by(QueuedTask.completed_at.asc())
-                    .limit(25)
+                    .order_by(QueuedTask.completed_at.desc())
+                    .limit(10)
                 )
                 res = await db.execute(stmt)
                 failed_tasks = res.scalars().all()
                 if failed_tasks:
                     logger.info(f"[QueueWorker-Retry] Retrying {len(failed_tasks)} failed callbacks...")
                     for t in failed_tasks:
-                        await _send_callback(t)
+                        await _send_callback(t, is_retry=True)
                     await db.commit()
         except Exception as retry_err:
             logger.error(f"[QueueWorker-Retry] Callback retry error: {retry_err}")

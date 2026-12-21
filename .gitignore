@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Secrets / local config
+.env
+
+# Databases / runtime state
+*.db
+*.sqlite
+*.sqlite3
+*.sock
+logs/
+
+# Generated media / TTS cache (frontend dist stays tracked)
+app/static/uploads/
+app/static/vocaburn/
+app/static/reader/
+static/

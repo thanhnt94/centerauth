@@ -8,6 +8,8 @@ import logging
 import json
 import base64
 import httpx
+import sqlite3
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,27 @@ class AudioGenerator:
         'ru': 'ru-RU-SvetlanaNeural',
         'it': 'it-IT-ElsaNeural'
     }
+
+
+    @classmethod
+    def _get_socks5_proxy(cls):
+        """Proxy for outbound TTS: env SOCKS5_PROXY, else CentralAuth system_settings.socks5_proxy (WARP)."""
+        proxy = (os.getenv("SOCKS5_PROXY") or "").strip()
+        if proxy:
+            return proxy
+        try:
+            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            db_path = os.path.abspath(os.path.join(base_dir, "..", "..", "Storage", "database", "CentralAuth.db"))
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                row = con.execute("select value from system_settings where key='socks5_proxy'").fetchone()
+            finally:
+                con.close()
+            if row and row[0] and str(row[0]).strip():
+                return str(row[0]).strip()
+        except Exception as e:
+            logger.warning(f"[TTS PROXY] Could not read socks5_proxy setting: {e}")
+        return None
 
     @staticmethod
     def parse_segments(text: str, default_lang: str = "vi"):
@@ -233,18 +256,31 @@ class AudioGenerator:
                 if not success_segment and (tag_engine == "edge" or (not bypass_parsing and tag_engine == "google")):
                     voice_edge = configured_voice or cls.EDGE_VOICES.get(lang.split('-')[0].lower())
                     if voice_edge:
-                        print(f"\n[TTS GENERATOR] [TRY EDGE] Attempting Microsoft Edge TTS for tag '{lang}' using voice '{voice_edge}'...")
-                        try:
-                            communicate = edge_tts.Communicate(seg_text, voice_edge)
-                            await communicate.save(temp_path)
-                            success_segment = True
-                            log_msg = f"[TTS GENERATOR] [SUCCESS EDGE] Microsoft Edge TTS generated successfully. Voice: '{voice_edge}' | Tag: '{lang}'"
-                            print(log_msg)
-                            logger.info(log_msg)
-                        except Exception as ee:
-                            logger.error(f"[TTS WARNING] Microsoft Edge TTS failed for voice '{voice_edge}': {ee}")
-                            if bypass_parsing:
-                                raise ValueError(f"Microsoft Edge TTS failed: {ee}")
+                        proxy = cls._get_socks5_proxy()
+                        # Prefer the configured proxy (WARP): the direct VPS IP is rate-limited for
+                        # some voices (vi-VN-HoaiMyNeural). Last attempt goes direct if proxy is down.
+                        attempts = [proxy, proxy, None] if proxy else [None, None, None]
+                        last_edge_err = None
+                        for attempt_no, attempt_proxy in enumerate(attempts, start=1):
+                            route = urlparse(attempt_proxy).netloc if attempt_proxy else "direct"
+                            print(f"\n[TTS GENERATOR] [TRY EDGE] Attempt {attempt_no}/3 tag '{lang}' voice '{voice_edge}' via {route}...")
+                            try:
+                                communicate = edge_tts.Communicate(seg_text, voice_edge, proxy=attempt_proxy)
+                                await communicate.save(temp_path)
+                                if not (os.path.exists(temp_path) and os.path.getsize(temp_path) > 0):
+                                    raise IOError("Edge TTS generated an empty file (0 bytes).")
+                                success_segment = True
+                                log_msg = f"[TTS GENERATOR] [SUCCESS EDGE] Voice: '{voice_edge}' | Tag: '{lang}' | Attempt: {attempt_no} | Route: {route}"
+                                print(log_msg)
+                                logger.info(log_msg)
+                                break
+                            except Exception as ee:
+                                last_edge_err = ee
+                                logger.error(f"[TTS WARNING] Edge TTS attempt {attempt_no}/3 failed for voice '{voice_edge}' via {route}: {ee}")
+                                if attempt_no < len(attempts):
+                                    await asyncio.sleep(1.5 * attempt_no)
+                        if not success_segment and bypass_parsing:
+                            raise ValueError(f"Microsoft Edge TTS failed: {last_edge_err}")
                     
                 # 3. Google Translate gTTS
                 if not success_segment and (tag_engine == "gtts" or not bypass_parsing):
